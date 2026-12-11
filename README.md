@@ -18,7 +18,7 @@ cmake --build build --config Release
 ```
 
 `.github/workflows/build.yml` shows the exact downloads. `tests/selfplay.py` plays random duels to the end and fails on
-any message it can't decode.
+any message it can't decode. `tests/replay_check.py` checks that duels replay exactly (see Replays).
 
 ## Protocol
 
@@ -26,8 +26,8 @@ One JSON object per line each way.
 
 ```
 {"cmd":"init","cdb":"cards.cdb","scripts":"CardScripts.zip"}          -> {"ev":"ready","cards":N,"scripts":N,"core":"11.0"}
-{"cmd":"start","players":[{"main":[codes],"extra":[codes]}, {...}],    -> {"ev":"started"}, then events
-  "seed":[4 x u64] (optional, random if left out), "lp":8000, "hand":5, "draw":1,
+{"cmd":"start","players":[{"main":[codes],"extra":[codes]}, {...}],    -> {"ev":"started","seed":["<u64>" x 4]}, then events
+  "seed":[4 x u64, numbers or decimal strings] (optional, random if left out), "lp":8000, "hand":5, "draw":1,
   "view":"split" (default: per-player events) | "all" (one view of everything, for local tests)}
 {"cmd":"respond","player":0|1,"answer":{...}}                            answers the waiting prompt
 {"cmd":"cards","codes":[codes]}                                        -> {"ev":"cards","cards":{"<code>":{name,desc,type,atk,def,
@@ -41,6 +41,20 @@ One JSON object per line each way.
 ```
 
 Player 0 goes first.
+
+### Replays
+
+`started` always carries the duel's seed as 4 decimal strings (the one sent, or the random one picked). Strings
+because JSON numbers above 2^53 lose precision in JavaScript / GDScript; `start` takes the seed either way, and a
+malformed seed is an error instead of a random duel. The same seed, decks, `lp` / `hand` / `draw` and the same
+`respond` / `surrender` commands in the same order (illegal answers included) give the same duel again, every output
+line identical, in a new engine process too, as long as the engine build, `cards.cdb` and the scripts are the same.
+The commands can be sent all at once: the engine finishes each before reading the next. This is what a host needs to
+rebuild a duel after a crash. `tests/replay_check.py` plays random duels, replays them blind in a fresh process and
+compares every line (400 of 400 identical when added).
+
+The core sends some "effect ended" messages (hints / counters removed, e.g. in the End Phase) in pointer order, which
+changes from process to process; the engine sorts each run of them so the stream stays the same.
 
 ### Test layouts (local duels)
 

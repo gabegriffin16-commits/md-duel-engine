@@ -21,7 +21,7 @@
 #include "messages.h"
 
 using json = nlohmann::json;
-static const char* VERSION = "0.4.0";
+static const char* VERSION = "0.4.1";
 
 // ------------------------------------------------------------------ card database (BabelCDB cards.cdb)
 struct CardRow { uint32_t alias = 0, type = 0, level = 0, attribute = 0; uint64_t race = 0; int32_t atk = 0, def = 0; std::vector<uint16_t> setcodes;
@@ -357,6 +357,36 @@ static json default_answer(const json& pr) {
 static void emit(const json& j) { std::cout << j.dump(-1, ' ', false, json::error_handler_t::replace) << "\n"; std::cout.flush(); }
 static void fail(const std::string& why) { emit({{"ev", "error"}, {"error", why}}); }
 
+// ------------------------------------------------------------------ duel seeds
+// A duel's seed: 4 x u64, given as numbers or as decimal strings (JSON numbers above 2^53 lose precision in
+// JavaScript / GDScript). Same seed + decks + answers (+ the same engine build, cards.cdb and scripts) = same duel.
+static bool parse_seed(const json& v, uint64_t out[4], std::string& err) {
+	err = "seed: 4 numbers or decimal strings (0 to 18446744073709551615)";
+	if(!v.is_array() || v.size() != 4) return false;
+	for(int i = 0; i < 4; i++) {
+		const json& x = v[i];
+		if(x.is_number_unsigned()) out[i] = x.get<uint64_t>();
+		else if(x.is_number_integer()) { if(x.get<int64_t>() < 0) return false; out[i] = (uint64_t)x.get<int64_t>(); }
+		else if(x.is_string()) {
+			const std::string& s = x.get_ref<const std::string&>();
+			if(s.empty() || s.size() > 20 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+			uint64_t r = 0;
+			for(char ch : s) {
+				uint64_t d = (uint64_t)(ch - '0');
+				if(r > (UINT64_MAX - d) / 10) return false;   // above 2^64 - 1
+				r = r * 10 + d;
+			}
+			out[i] = r;
+		} else return false;
+	}
+	err.clear();
+	return true;
+}
+static void random_seed(uint64_t out[4]) { std::random_device rd; std::mt19937_64 g(((uint64_t)rd() << 32) ^ rd()); for(int i = 0; i < 4; i++) out[i] = g(); }
+static json seed_json(const uint64_t s[4]) { json a = json::array(); for(int i = 0; i < 4; i++) a.push_back(std::to_string(s[i])); return a; }
+// The Deck shuffle's generator, from the duel's seed.
+static std::mt19937_64 deck_rng_of(const uint64_t s[4]) { return std::mt19937_64(s[0] ^ (s[1] * 0x9E3779B97F4A7C15ull) ^ s[2] ^ s[3]); }
+
 // ------------------------------------------------------------------ board snapshots (from the core's queries)
 static const uint32_t QFLAGS = QUERY_CODE | QUERY_POSITION | QUERY_TYPE | QUERY_LEVEL | QUERY_RANK | QUERY_ATTRIBUTE |
 	QUERY_RACE | QUERY_ATTACK | QUERY_DEFENSE | QUERY_BASE_ATTACK | QUERY_BASE_DEFENSE | QUERY_EQUIP_CARD |
@@ -426,6 +456,37 @@ static json seen(const json& c, uint8_t con, uint32_t loc, int viewer) {
 	if(c.contains("materials")) h["materials"] = c["materials"];   // Xyz materials are public
 	if(c.contains("counters")) h["counters"] = c["counters"];
 	return h;
+}
+
+// ------------------------------------------------------------------ message batches
+// The messages of one batch from the core: (offset of the type byte, length with the type byte), in order, except
+// that each run of consecutive "effect ended" messages (hint removed from a card / player, counters removed) is
+// sorted by its bytes. The core sends those while walking a set of effects kept in pointer order (e.g. effects that
+// end in the End Phase), and pointers differ from one engine process to the next: without this a replay (same seed
+// and answers, new process) gives the same duel with these messages in another order. Their order means nothing.
+static std::vector<std::pair<size_t, uint32_t>> batch_messages(const uint8_t* p, uint32_t n) {
+	std::vector<std::pair<size_t, uint32_t>> out;
+	for(size_t o = 0; o + 4 <= n;) {
+		uint32_t ln = 0; std::memcpy(&ln, p + o, 4);
+		if(ln >= 1 && o + 4 + ln <= n) out.push_back({o + 4, ln});
+		o += 4 + ln;
+	}
+	auto removal = [p](const std::pair<size_t, uint32_t>& m) {
+		int t = p[m.first]; const uint8_t* b = p + m.first + 1; uint32_t len = m.second - 1;
+		if(t == MSG_PLAYER_HINT) return len >= 2 && b[1] == PHINT_DESC_REMOVE;      // player u8, type u8, value u64
+		if(t == MSG_CARD_HINT) return len >= 11 && b[10] == CHINT_DESC_REMOVE;      // loc_info (10 bytes), type u8, value u64
+		return t == MSG_REMOVE_COUNTER;
+	};
+	auto bytes_less = [p](const std::pair<size_t, uint32_t>& a, const std::pair<size_t, uint32_t>& b) {
+		return std::lexicographical_compare(p + a.first, p + a.first + a.second, p + b.first, p + b.first + b.second);
+	};
+	for(size_t i = 0; i < out.size();) {
+		size_t j = i;
+		while(j < out.size() && removal(out[j])) j++;
+		if(j - i > 1) std::stable_sort(out.begin() + i, out.begin() + j, bytes_less);
+		i = j > i ? j : i + 1;
+	}
+	return out;
 }
 
 // ------------------------------------------------------------------ the duel
@@ -519,15 +580,18 @@ struct Duel {
 
 	~Duel() { if(h) OCG_DestroyDuel(h); }
 
+	uint64_t seed[4] = {0, 0, 0, 0};   // the duel's seed (sent back in "started")
 	bool dev = false;     // dev commands allowed (local duels)
 	int ff = -1;          // playing through to this player's turn without showing it (a layout that starts on turn 2)
 	int ffRetries = 0;
 
 	// Starts a duel from a layout (see layout_lua). Decks left out of the layout come from `decks` (shuffled).
-	bool create_layout(json L, const json& decks, std::string& err) {
+	// seedv: the duel's seed (see parse_seed), null = random.
+	bool create_layout(json L, const json& decks, const json& seedv, std::string& err) {
 		OCG_DuelOptions o{};
-		std::random_device rd; std::mt19937_64 g(((uint64_t)rd() << 32) ^ rd());
-		for(auto& s : o.seed) s = g();
+		if(seedv.is_null()) random_seed(seed); else if(!parse_seed(seedv, seed, err)) return false;
+		for(int i = 0; i < 4; i++) o.seed[i] = seed[i];
+		std::mt19937_64 g = deck_rng_of(seed);
 		o.flags = DUEL_MODE_MR5 | DUEL_ATTACK_FIRST_TURN;
 		o.team1 = {8000, 0, 1}; o.team2 = {8000, 0, 1};
 		o.cardReader = card_reader; o.scriptReader = script_reader; o.logHandler = log_handler; o.cardReaderDone = card_reader_done;
@@ -597,9 +661,9 @@ struct Duel {
 
 	bool create(const json& req, std::string& err) {
 		OCG_DuelOptions o{};
-		if(req.contains("seed") && req["seed"].is_array() && req["seed"].size() == 4)
-			for(int i = 0; i < 4; i++) o.seed[i] = req["seed"][i].get<uint64_t>();
-		else { std::random_device rd; std::mt19937_64 g(((uint64_t)rd() << 32) ^ rd()); for(auto& s : o.seed) s = g(); }
+		const json seedv = req.value("seed", json());
+		if(seedv.is_null()) random_seed(seed); else if(!parse_seed(seedv, seed, err)) return false;
+		for(int i = 0; i < 4; i++) o.seed[i] = seed[i];
 		o.flags = DUEL_MODE_MR5;
 		uint32_t startLp = req.value("lp", 8000u), hand = req.value("hand", 5u), draw = req.value("draw", 1u);
 		o.team1 = {startLp, hand, draw}; o.team2 = {startLp, hand, draw};
@@ -609,7 +673,7 @@ struct Duel {
 			if(!script_reader(nullptr, h, f)) { err = std::string("missing core script ") + f; return false; }
 		if(!req.contains("players") || !req["players"].is_array() || req["players"].size() != 2) { err = "players: two decks needed"; return false; }
 		json unknown = json::array();
-		std::mt19937_64 deck_rng(o.seed[0] ^ (o.seed[1] * 0x9E3779B97F4A7C15ull) ^ o.seed[2] ^ o.seed[3]);
+		std::mt19937_64 deck_rng = deck_rng_of(seed);
 		for(uint8_t p = 0; p < 2; p++) {
 			const json& pl = req["players"][p];
 			auto add = [&](uint32_t code, uint32_t loc) {
@@ -639,42 +703,37 @@ struct Duel {
 			int st = OCG_DuelProcess(h);
 			uint32_t n = 0;
 			const uint8_t* p = (const uint8_t*)OCG_DuelGetMessage(h, &n);
-			for(size_t o = 0; o + 4 <= n;) {
-				uint32_t ln = 0; std::memcpy(&ln, p + o, 4);
-				if(ln >= 1 && o + 4 + ln <= n) {
-					int t = p[o + 4];
-					json m = msg::decode(t, p + o + 5, ln - 1);
-					if(t == MSG_RELOAD_FIELD) { o += 4 + ln; continue; }   // a layout being set up: the states show it
-					if(ff >= 0 && t == MSG_RETRY && ++ffRetries > 20) { ff = -1; fail("couldn't play through to the layout's turn"); }
-					if(ff >= 0 && (msg::is_prompt(t) || t == MSG_RETRY)) {
-						if(t != MSG_RETRY) { prompt = m; prompt["type"] = t; promptType = t; }
-						std::string bytes, err;
-						msg::encode_response(promptType, prompt, default_answer(prompt), bytes, err);
-						OCG_DuelSetResponse(h, bytes.data(), (uint32_t)bytes.size());
-						promptType = 0;
-						o += 4 + ln;
-						continue;
-					}
-					if(ff >= 0) {
-						track(m);
-						if(t == MSG_NEW_TURN && m.value("player", -1) == ff) { ff = -1; send_states(); m["_tracked"] = true; }
-						else { o += 4 + ln; continue; }
-					}
-					if(t == MSG_RETRY) {
-						// The last answer wasn't legal: the core asks the same question again.
-						promptType = prompt.value("type", 0);
-						send_prompt("retry");
-						return;
-					}
-					if(msg::is_prompt(t)) { promptType = t; prompt = m; prompt["type"] = t; send_prompt("prompt"); }
-					else {
-						if(m.contains("_tracked")) m.erase("_tracked"); else track(m);
-						if(!split) emit({{"ev", "msg"}, {"msg", m}});
-						else for(int v = 0; v < 2; v++) { json f = msg::for_viewer(m, v); if(!f.is_null()) to(v, {{"ev", "msg"}, {"msg", f}}); }
-						if(t == MSG_WIN) { over = true; promptType = 0; send_states(); emit({{"ev", "end"}, {"winner", m.value("player", 2)}, {"reason", m.value("reason", 0)}}); return; }
-					}
+			for(auto [at, ln] : batch_messages(p, n)) {
+				int t = p[at];
+				json m = msg::decode(t, p + at + 1, ln - 1);
+				if(t == MSG_RELOAD_FIELD) continue;   // a layout being set up: the states show it
+				if(ff >= 0 && t == MSG_RETRY && ++ffRetries > 20) { ff = -1; fail("couldn't play through to the layout's turn"); }
+				if(ff >= 0 && (msg::is_prompt(t) || t == MSG_RETRY)) {
+					if(t != MSG_RETRY) { prompt = m; prompt["type"] = t; promptType = t; }
+					std::string bytes, err;
+					msg::encode_response(promptType, prompt, default_answer(prompt), bytes, err);
+					OCG_DuelSetResponse(h, bytes.data(), (uint32_t)bytes.size());
+					promptType = 0;
+					continue;
 				}
-				o += 4 + ln;
+				if(ff >= 0) {
+					track(m);
+					if(t == MSG_NEW_TURN && m.value("player", -1) == ff) { ff = -1; send_states(); m["_tracked"] = true; }
+					else continue;
+				}
+				if(t == MSG_RETRY) {
+					// The last answer wasn't legal: the core asks the same question again.
+					promptType = prompt.value("type", 0);
+					send_prompt("retry");
+					return;
+				}
+				if(msg::is_prompt(t)) { promptType = t; prompt = m; prompt["type"] = t; send_prompt("prompt"); }
+				else {
+					if(m.contains("_tracked")) m.erase("_tracked"); else track(m);
+					if(!split) emit({{"ev", "msg"}, {"msg", m}});
+					else for(int v = 0; v < 2; v++) { json f = msg::for_viewer(m, v); if(!f.is_null()) to(v, {{"ev", "msg"}, {"msg", f}}); }
+					if(t == MSG_WIN) { over = true; promptType = 0; send_states(); emit({{"ev", "end"}, {"winner", m.value("player", 2)}, {"reason", m.value("reason", 0)}}); return; }
+				}
 			}
 			if(promptType) return;
 			if(st == OCG_DUEL_STATUS_END) { if(!over) { over = true; send_states(); emit({{"ev", "end"}, {"winner", 2}, {"reason", -1}}); } return; }
@@ -716,11 +775,11 @@ int main(int argc, char** argv) {
 			if(!ready) { fail("init first"); continue; }
 			duel = std::make_unique<Duel>();
 			std::string err;
-			bool ok = req.contains("setup") ? duel->create_layout(req["setup"], req.value("players", json::array()), err) : duel->create(req, err);
+			bool ok = req.contains("setup") ? duel->create_layout(req["setup"], req.value("players", json::array()), req.value("seed", json()), err) : duel->create(req, err);
 			if(ok && req.value("dev", false)) duel->dev = true;
 			if(ok && req.contains("setup")) duel->split = req.value("view", std::string("split")) != "all";
 			if(!ok) { fail(err); duel.reset(); continue; }
-			emit({{"ev", "started"}, {"id", id}});
+			emit({{"ev", "started"}, {"id", id}, {"seed", seed_json(duel->seed)}});
 			duel->send_states();   // the starting board (decks placed, empty hands) before the opening draws
 			duel->pump();
 		} else if(cmd == "respond") {
@@ -823,7 +882,7 @@ int main(int argc, char** argv) {
 			} else if(op != "load" && op != "turn") { emit({{"ev", "dev"}, {"ok", false}, {"error", "unknown op " + op}}); continue; }
 			json decks = json::array();
 			auto next = std::make_unique<Duel>();
-			if(!next->create_layout(L, decks, err)) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); continue; }
+			if(!next->create_layout(L, decks, json(), err)) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); continue; }
 			next->split = duel->split;
 			duel = std::move(next);
 			emit({{"ev", "reset"}});
