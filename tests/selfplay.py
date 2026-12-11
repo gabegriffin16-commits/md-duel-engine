@@ -2,6 +2,8 @@
 
   py tests/selfplay.py <duel-engine.exe> <cards.cdb> <CardScripts.zip> <deckA.json> <deckB.json> [games] [seed]
 
+The engine may also be the library (mdd.dll / libmdd.so / libmdd.dylib: tests/libengine.py runs it in-process).
+
 Decks: {"main":[codes], "extra":[codes]}. Every prompt gets a random answer that is usually legal (the engine
 asks again on an illegal one). Each game is played twice with the same seed and answers: once with one view of
 everything ("all") and once with per-player views ("split", as online). Fails when:
@@ -11,8 +13,11 @@ everything ("all") and once with per-player views ("split", as online). Fails wh
   - a LEAK: a player saw a card code before it was ever public in the "all" run and it isn't in their own deck.
 tests/replay_check.py imports the random player (answer) and merge from here.
 """
-import json, random, subprocess, sys, time
+import json, os, random, sys, time
 from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import libengine   # the program or the library
 
 decks = []    # the two decks being played (announce_card names a card from them); set by main()
 SEED = 1
@@ -188,7 +193,7 @@ def main():
     GAMES = int(sys.argv[6]) if len(sys.argv) > 6 else 5
     SEED = int(sys.argv[7]) if len(sys.argv) > 7 else 1
     decks = [json.load(open(DA)), json.load(open(DB))]
-    p = subprocess.Popen([ENG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+    p = libengine.start(ENG)
     send({"cmd": "init", "cdb": CDB, "scripts": ZIP})
     r = read()
     assert r.get("ev") == "ready", r

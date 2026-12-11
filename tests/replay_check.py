@@ -15,27 +15,39 @@ views: "split" (online, per-player events), "all", or "both" (default: every gam
 3. A duel matches when the two output streams are identical, line for line. Fails if any duel doesn't match. A
    mismatch is also compared with each run of "effect ended" messages sorted, to tell "same duel, messages in another
    order" from a duel that went differently. REPLAY_DUMP=<folder> writes both streams of each mismatch there.
+REPLAY_ENGINE=<program or library> replays with another build than the one that recorded (e.g. the library, mdd.dll /
+libmdd.so / libmdd.dylib, which tests/libengine.py runs in-process): every line must still be identical.
+tests/parity.py imports record() from here.
 """
-import json, os, random, subprocess, sys, threading, time
+import json, os, random, sys, threading, time
 from itertools import product
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import selfplay   # answer() (the random player)
+import libengine  # the program or the library
 
-ENG, CDB, ZIP = sys.argv[1:4]
-GAMES = int(sys.argv[4]) if len(sys.argv) > 4 else 60
-SEED = int(sys.argv[5]) if len(sys.argv) > 5 else 1
-VIEW = sys.argv[6] if len(sys.argv) > 6 else "both"
-VIEWS = ["split", "all"] if VIEW == "both" else [VIEW]
+ENG = CDB = ZIP = None
+GAMES, SEED, VIEWS = 60, 1, ["split", "all"]
 DUMP = os.environ.get("REPLAY_DUMP")   # folder: write both streams of each duel that doesn't match
+REPLAY_ENG = os.environ.get("REPLAY_ENGINE")   # replay with this build instead of ENG
+
+
+def configure(argv):
+    global ENG, CDB, ZIP, GAMES, SEED, VIEWS
+    ENG, CDB, ZIP = argv[1:4]
+    GAMES = int(argv[4]) if len(argv) > 4 else 60
+    SEED = int(argv[5]) if len(argv) > 5 else 1
+    view = argv[6] if len(argv) > 6 else "both"
+    VIEWS = ["split", "all"] if view == "both" else [view]
+
 DECKDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decks")
 DECKS = [(n[:-5], json.load(open(os.path.join(DECKDIR, n)))) for n in sorted(os.listdir(DECKDIR)) if n.endswith(".json")]
 PAIRS = list(product(range(len(DECKS)), repeat=2))
 
 
 class Engine:
-    def __init__(self):
-        self.p = subprocess.Popen([ENG], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+    def __init__(self, path=None):
+        self.p = libengine.start(path or ENG)
         self.send({"cmd": "init", "cdb": CDB, "scripts": ZIP})
         r = json.loads(self.line())
         assert r.get("ev") == "ready", r
@@ -139,6 +151,7 @@ def first_diff(a, b):
 
 
 def main():
+    configure(sys.argv)
     seeder = random.Random(SEED)
     games = []   # (game, view, deck names, commands, lines, stats)
     problems = []
@@ -160,7 +173,8 @@ def main():
     eng.quit()
     print(f"recorded {len(games)} duels in {time.time() - t0:.0f}s")
 
-    eng = Engine()   # fresh process: what a restarted host would run
+    eng = Engine(REPLAY_ENG)   # fresh process: what a restarted host would run
+    if REPLAY_ENG: print("replaying with", REPLAY_ENG, eng.ready)
     matched, order_only, slow = 0, 0, []
     for i, (g, view, names, cmds, lines, stats) in enumerate(reversed(games)):
         cmds = json.loads(json.dumps(cmds))

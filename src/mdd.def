@@ -1,0 +1,7 @@
+; What mdd.dll exports (include/mdd.h).
+EXPORTS
+	mdd_open
+	mdd_send
+	mdd_poll
+	mdd_close
+	mdd_version

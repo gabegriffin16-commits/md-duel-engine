@@ -1,13 +1,15 @@
-// duel-engine: runs a two-player Yu-Gi-Oh! duel in ygopro-core and talks JSON lines over stdin/stdout.
-// AGPL-3.0-or-later. See README.md for the protocol.
+// duel-engine: runs a two-player Yu-Gi-Oh! duel in ygopro-core and talks JSON lines (see README.md for the
+// protocol). This is the library behind the C API in include/mdd.h: the duel-engine program (src/driver.cpp) feeds
+// it stdin and prints what it answers; a game can link it instead of running the program. AGPL-3.0-or-later.
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -19,16 +21,47 @@
 #include "ocgapi.h"
 #include "ocgapi_constants.h"
 #include "messages.h"
+#include "mdd.h"
 
 using json = nlohmann::json;
 static const char* VERSION = "0.4.1";
 
-// ------------------------------------------------------------------ card database (BabelCDB cards.cdb)
+// ------------------------------------------------------------------ one engine (mdd_open)
 struct CardRow { uint32_t alias = 0, type = 0, level = 0, attribute = 0; uint64_t race = 0; int32_t atk = 0, def = 0; std::vector<uint16_t> setcodes;
 	uint64_t setcode = 0; uint32_t ot = 0; std::string name, desc; std::vector<std::string> strs; };
-static std::unordered_map<uint32_t, CardRow> g_cards;
+using CardMap = std::unordered_map<uint32_t, CardRow>;
+struct Duel;
 
-static bool load_cdb(const std::string& path, std::string& err) {
+// Everything one engine knows: card data, scripts, the running duel and its output. Nothing is
+// shared between engines, so each mdd_open starts from scratch. The core's callbacks get the engine as payload.
+struct mdd_engine {
+	CardMap cards;
+	mz_zip_archive zip{};
+	std::vector<char> zip_data;
+	bool zip_open = false;
+	std::string script_dir;
+	std::unordered_map<std::string, uint32_t> zip_index;
+	std::unordered_map<std::string, std::string> script_cache;
+	std::unique_ptr<Duel> duel;
+	bool ready = false;   // "init" loaded the data
+	bool quit = false;    // got "quit": every later command is ignored
+	std::deque<std::string> queue;   // output lines not polled yet
+	std::string polled;   // the line mdd_poll handed out last
+
+	void emit(const json& j) { queue.push_back(j.dump(-1, ' ', false, json::error_handler_t::replace)); }
+	void fail(const std::string& why) { emit({{"ev", "error"}, {"error", why}}); }
+	void close_scripts() {
+		if(zip_open) mz_zip_reader_end(&zip);
+		zip_open = false;
+		zip_data.clear(); zip_index.clear(); script_cache.clear(); script_dir.clear();
+	}
+	void command(const std::string& line);
+	~mdd_engine();
+};
+using Engine = mdd_engine;
+
+// ------------------------------------------------------------------ card database (BabelCDB cards.cdb)
+static bool load_cdb(Engine& e, const std::string& path, std::string& err) {
 	sqlite3* db = nullptr;
 	if(sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) { err = "can't open card database"; if(db) sqlite3_close(db); return false; }
 	sqlite3_stmt* st = nullptr;
@@ -54,19 +87,20 @@ static bool load_cdb(const std::string& path, std::string& err) {
 		r.name = txt(10); r.desc = txt(11);
 		for(int i = 0; i < 16; i++) r.strs.push_back(txt(12 + i));
 		while(!r.strs.empty() && r.strs.back().empty()) r.strs.pop_back();
-		g_cards[id] = std::move(r);
+		e.cards[id] = std::move(r);
 	}
 	sqlite3_finalize(st);
 	sqlite3_close(db);
 	return true;
 }
-static void card_reader(void*, uint32_t code, OCG_CardData* out) {
+static void card_reader(void* payload, uint32_t code, OCG_CardData* out) {
 	static uint16_t zero = 0;
 	std::memset(out, 0, sizeof(*out));
 	out->code = code;
 	out->setcodes = &zero;
-	auto it = g_cards.find(code);
-	if(it == g_cards.end()) return;
+	const CardMap& cards = static_cast<Engine*>(payload)->cards;
+	auto it = cards.find(code);
+	if(it == cards.end()) return;
 	const CardRow& r = it->second;
 	out->alias = r.alias;
 	out->setcodes = const_cast<uint16_t*>(r.setcodes.data());
@@ -83,11 +117,6 @@ static void card_reader(void*, uint32_t code, OCG_CardData* out) {
 static void card_reader_done(void*, OCG_CardData*) {}
 
 // ------------------------------------------------------------------ scripts (ProjectIgnis CardScripts zip or folder)
-static mz_zip_archive g_zip;
-static std::vector<char> g_zip_data;
-static bool g_zip_open = false;
-static std::string g_script_dir;
-static std::unordered_map<std::string, uint32_t> g_zip_index;
 
 static int score_folder(const std::string& path) {
 	// Prefer official scripts over pre-release / unofficial when a name exists in several folders.
@@ -99,60 +128,60 @@ static int score_folder(const std::string& path) {
 }
 static std::string base_name(const std::string& p) { size_t s = p.find_last_of("/\\"); return s == std::string::npos ? p : p.substr(s + 1); }
 
-static bool open_scripts(const std::string& path, std::string& err) {
+static bool open_scripts(Engine& e, const std::string& path, std::string& err) {
 	if(path.size() > 4 && path.substr(path.size() - 4) == ".zip") {
-		std::memset(&g_zip, 0, sizeof(g_zip));
+		std::memset(&e.zip, 0, sizeof(e.zip));
 		std::ifstream zf(std::filesystem::u8path(path), std::ios::binary);
 		if(!zf) { err = "can't open scripts zip"; return false; }
-		g_zip_data.assign(std::istreambuf_iterator<char>(zf), std::istreambuf_iterator<char>());
-		if(!mz_zip_reader_init_mem(&g_zip, g_zip_data.data(), g_zip_data.size(), 0)) { err = "scripts zip is damaged"; return false; }
-		g_zip_open = true;
+		e.zip_data.assign(std::istreambuf_iterator<char>(zf), std::istreambuf_iterator<char>());
+		if(!mz_zip_reader_init_mem(&e.zip, e.zip_data.data(), e.zip_data.size(), 0)) { err = "scripts zip is damaged"; return false; }
+		e.zip_open = true;
 		std::map<std::string, int> best;
-		uint32_t n = mz_zip_reader_get_num_files(&g_zip);
+		uint32_t n = mz_zip_reader_get_num_files(&e.zip);
 		for(uint32_t i = 0; i < n; i++) {
 			char fn[512];
-			mz_zip_reader_get_filename(&g_zip, i, fn, sizeof(fn));
+			mz_zip_reader_get_filename(&e.zip, i, fn, sizeof(fn));
 			std::string f = fn;
 			if(f.size() < 5 || f.substr(f.size() - 4) != ".lua") continue;
 			std::string b = base_name(f);
 			int sc = score_folder(f);
 			auto it = best.find(b);
-			if(it == best.end() || sc < it->second) { best[b] = sc; g_zip_index[b] = i; }
+			if(it == best.end() || sc < it->second) { best[b] = sc; e.zip_index[b] = i; }
 		}
-		if(g_zip_index.empty()) { err = "no scripts in zip"; return false; }
+		if(e.zip_index.empty()) { err = "no scripts in zip"; return false; }
 		return true;
 	}
-	g_script_dir = path;
+	e.script_dir = path;
 	return true;
 }
-static bool read_script(const std::string& name, std::string& out) {
-	if(g_zip_open) {
-		auto it = g_zip_index.find(name);
-		if(it == g_zip_index.end()) return false;
+static bool read_script(Engine& e, const std::string& name, std::string& out) {
+	if(e.zip_open) {
+		auto it = e.zip_index.find(name);
+		if(it == e.zip_index.end()) return false;
 		size_t sz = 0;
-		void* p = mz_zip_reader_extract_to_heap(&g_zip, it->second, &sz, 0);
+		void* p = mz_zip_reader_extract_to_heap(&e.zip, it->second, &sz, 0);
 		if(!p) return false;
 		out.assign((const char*)p, sz);
 		mz_free(p);
 		return true;
 	}
 	for(const char* s : {"official/", "", "pre-release/", "unofficial/"}) {
-		std::ifstream f(std::filesystem::u8path(g_script_dir + "/" + s + name), std::ios::binary);
+		std::ifstream f(std::filesystem::u8path(e.script_dir + "/" + s + name), std::ios::binary);
 		if(f) { std::stringstream ss; ss << f.rdbuf(); out = ss.str(); return true; }
 	}
 	return false;
 }
-static std::unordered_map<std::string, std::string> g_script_cache;
-static int script_reader(void*, OCG_Duel duel, const char* name) {
+static int script_reader(void* payload, OCG_Duel duel, const char* name) {
+	Engine& e = *static_cast<Engine*>(payload);
 	std::string b = base_name(name);
-	auto it = g_script_cache.find(b);
-	if(it == g_script_cache.end()) { std::string src; if(!read_script(b, src)) src.clear(); it = g_script_cache.emplace(b, std::move(src)).first; }
+	auto it = e.script_cache.find(b);
+	if(it == e.script_cache.end()) { std::string src; if(!read_script(e, b, src)) src.clear(); it = e.script_cache.emplace(b, std::move(src)).first; }
 	if(it->second.empty()) return 0;
 	return OCG_LoadScript(duel, it->second.data(), (uint32_t)it->second.size(), name);
 }
-static void log_handler(void*, const char* text, int type) {
+static void log_handler(void* payload, const char* text, int type) {
 	json j; j["ev"] = "log"; j["type"] = type; j["text"] = text ? text : "";
-	std::cout << j.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
+	static_cast<Engine*>(payload)->emit(j);
 }
 
 static std::string lower(std::string s) { for(auto& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; }
@@ -168,13 +197,13 @@ static json card_json(uint32_t code, const CardRow& r) {
 
 // ------------------------------------------------------------------ dev layouts (test setups, local duels only)
 // A card given as a code or a name: exact name (case-insensitive) first, else the shortest name containing it.
-static uint32_t resolve_card(const json& v, std::string& err) {
-	if(v.is_number()) { uint32_t c = v.get<uint32_t>(); if(g_cards.count(c)) return c; err = "unknown card code " + std::to_string(c); return 0; }
+static uint32_t resolve_card(const CardMap& cards, const json& v, std::string& err) {
+	if(v.is_number()) { uint32_t c = v.get<uint32_t>(); if(cards.count(c)) return c; err = "unknown card code " + std::to_string(c); return 0; }
 	if(!v.is_string()) { err = "card missing"; return 0; }
 	std::string q = lower(v.get<std::string>());
 	uint32_t best = 0; size_t bestLen = SIZE_MAX;
 	std::vector<std::pair<size_t, std::string>> near;
-	for(auto& [code, r] : g_cards) {
+	for(auto& [code, r] : cards) {
 		if(r.alias || r.name.empty()) continue;
 		std::string n = lower(r.name);
 		if(n == q) return code;
@@ -210,11 +239,11 @@ static uint32_t pos_of(const json& v, uint32_t def) {
 //   owner, equippedTo{con,seq}}; null = empty zone. actions: {"do":"summon", player, card, pos, materials[],
 //   "how":"special"|"normal"}, {"do":"draw", player, count}, {"do":"damage"|"recover", player, amount},
 //   {"do":"destroy"|"tograve"|"banish"|"tohand", player, card} (a card that player controls on the field).
-static bool layout_lua(const json& L, std::string& out, std::string& err) {
+static bool layout_lua(const CardMap& cards, const json& L, std::string& out, std::string& err) {
 	std::ostringstream o;
 	auto code_of = [&](const json& e) -> uint32_t {
-		if(e.is_object()) return resolve_card(e.contains("card") ? e["card"] : e.value("code", json()), err);
-		return resolve_card(e, err);
+		if(e.is_object()) return resolve_card(cards, e.contains("card") ? e["card"] : e.value("code", json()), err);
+		return resolve_card(cards, e, err);
 	};
 	o << "local M,S,A={},{},{}\n";
 	o << "Debug.ReloadFieldBegin(" << (uint64_t)(DUEL_MODE_MR5 | DUEL_ATTACK_FIRST_TURN) << ",0)\n";
@@ -252,7 +281,7 @@ static bool layout_lua(const json& L, std::string& out, std::string& err) {
 			o << "M[" << p * 10 + seq << "]=Debug.AddCard(" << c << "," << owner << "," << p << "," << LOCATION_MZONE << "," << seq << "," << ps << ",true)\n";
 			if(e.is_object()) {
 				for(auto& m : e.value("materials", json::array())) {
-					uint32_t mc = resolve_card(m, err); if(!mc) return false;
+					uint32_t mc = resolve_card(cards, m, err); if(!mc) return false;
 					o << "Debug.AddCard(" << mc << "," << p << "," << p << "," << LOCATION_MZONE << "," << seq << "," << POS_FACEUP_ATTACK << ")\n";
 				}
 				for(auto& ct : e.value("counters", json::array()))
@@ -288,7 +317,7 @@ static bool layout_lua(const json& L, std::string& out, std::string& err) {
 		int p = a.value("player", 0) & 1;
 		if(d == "summon") {
 			uint32_t c = code_of(a); if(!c) return false;
-			const CardRow& r = g_cards[c];
+			const CardRow& r = cards.at(c);
 			bool ex = is_extra_type(r.type);
 			o << "A[" << i << "]=Debug.AddCard(" << c << "," << p << "," << p << "," << (ex ? LOCATION_EXTRA : LOCATION_HAND) << ",0," << POS_FACEDOWN_DEFENSE << ")\n";
 			uint32_t ps = pos_of(a.value("pos", json()), POS_FACEUP_ATTACK);
@@ -300,7 +329,7 @@ static bool layout_lua(const json& L, std::string& out, std::string& err) {
 					((r.type & TYPE_RITUAL) && (r.type & TYPE_MONSTER)) ? "SUMMON_TYPE_RITUAL" : "SUMMON_TYPE_SPECIAL";
 				run << "if Duel.SpecialSummon(A[" << i << "]," << st << "," << p << "," << p << ",true,false," << ps << ")>0 then A[" << i << "]:CompleteProcedure()\n";
 				for(auto& m : a.value("materials", json::array())) {
-					uint32_t mc = resolve_card(m, err); if(!mc) return false;
+					uint32_t mc = resolve_card(cards, m, err); if(!mc) return false;
 					run << " Debug.AddCard(" << mc << "," << p << "," << p << "," << LOCATION_MZONE << ",A[" << i << "]:GetSequence()," << POS_FACEUP_ATTACK << ")\n";
 				}
 				run << "end\n";
@@ -352,10 +381,6 @@ static json default_answer(const json& pr) {
 	if(t == "select_position") { int ps = pr.value("positions", 1); return {{"pos", ps & -ps}}; }
 	return json::object();
 }
-
-// ------------------------------------------------------------------ output
-static void emit(const json& j) { std::cout << j.dump(-1, ' ', false, json::error_handler_t::replace) << "\n"; std::cout.flush(); }
-static void fail(const std::string& why) { emit({{"ev", "error"}, {"error", why}}); }
 
 // ------------------------------------------------------------------ duel seeds
 // A duel's seed: 4 x u64, given as numbers or as decimal strings (JSON numbers above 2^53 lose precision in
@@ -491,6 +516,11 @@ static std::vector<std::pair<size_t, uint32_t>> batch_messages(const uint8_t* p,
 
 // ------------------------------------------------------------------ the duel
 struct Duel {
+	Engine& eng;                       // where events go; its card data and scripts
+	explicit Duel(Engine& e) : eng(e) {}
+	void emit(const json& j) { eng.emit(j); }
+	void fail(const std::string& why) { eng.fail(why); }
+
 	OCG_Duel h = nullptr;
 	int promptType = 0; json prompt;   // the decision the duel is waiting for (promptType 0 = none)
 	bool over = false;
@@ -595,9 +625,10 @@ struct Duel {
 		o.flags = DUEL_MODE_MR5 | DUEL_ATTACK_FIRST_TURN;
 		o.team1 = {8000, 0, 1}; o.team2 = {8000, 0, 1};
 		o.cardReader = card_reader; o.scriptReader = script_reader; o.logHandler = log_handler; o.cardReaderDone = card_reader_done;
+		o.payload1 = o.payload2 = o.payload3 = o.payload4 = &eng;
 		if(OCG_CreateDuel(&h, &o) != OCG_DUEL_CREATION_SUCCESS) { h = nullptr; err = "couldn't create the duel"; return false; }
 		for(const char* f : {"constant.lua", "utility.lua"})
-			if(!script_reader(nullptr, h, f)) { err = std::string("missing core script ") + f; return false; }
+			if(!script_reader(&eng, h, f)) { err = std::string("missing core script ") + f; return false; }
 		if(!L.contains("players") || !L["players"].is_array()) L["players"] = json::array({json::object(), json::object()});
 		while(L["players"].size() < 2) L["players"].push_back(json::object());
 		for(int p = 0; p < 2; p++) {
@@ -612,7 +643,7 @@ struct Duel {
 			if(!pl.contains("extra")) pl["extra"] = d.value("extra", json::array());
 		}
 		std::string src;
-		if(!layout_lua(L, src, err)) return false;
+		if(!layout_lua(eng.cards, L, src, err)) return false;
 		if(!OCG_LoadScript(h, src.data(), (uint32_t)src.size(), "layout.lua")) { err = "the layout script failed (see the log)"; return false; }
 		split = L.value("view", std::string("split")) != "all";
 		dev = true;
@@ -668,16 +699,17 @@ struct Duel {
 		uint32_t startLp = req.value("lp", 8000u), hand = req.value("hand", 5u), draw = req.value("draw", 1u);
 		o.team1 = {startLp, hand, draw}; o.team2 = {startLp, hand, draw};
 		o.cardReader = card_reader; o.scriptReader = script_reader; o.logHandler = log_handler; o.cardReaderDone = card_reader_done;
+		o.payload1 = o.payload2 = o.payload3 = o.payload4 = &eng;
 		if(OCG_CreateDuel(&h, &o) != OCG_DUEL_CREATION_SUCCESS) { h = nullptr; err = "couldn't create the duel"; return false; }
 		for(const char* f : {"constant.lua", "utility.lua"})
-			if(!script_reader(nullptr, h, f)) { err = std::string("missing core script ") + f; return false; }
+			if(!script_reader(&eng, h, f)) { err = std::string("missing core script ") + f; return false; }
 		if(!req.contains("players") || !req["players"].is_array() || req["players"].size() != 2) { err = "players: two decks needed"; return false; }
 		json unknown = json::array();
 		std::mt19937_64 deck_rng = deck_rng_of(seed);
 		for(uint8_t p = 0; p < 2; p++) {
 			const json& pl = req["players"][p];
 			auto add = [&](uint32_t code, uint32_t loc) {
-				if(!g_cards.count(code)) { unknown.push_back(code); return; }
+				if(!eng.cards.count(code)) { unknown.push_back(code); return; }
 				OCG_NewCardInfo i{p, 0, code, p, loc, 0, POS_FACEDOWN_DEFENSE};
 				OCG_DuelNewCard(h, &i);
 			};
@@ -752,152 +784,184 @@ struct Duel {
 	}
 };
 
-int main(int argc, char** argv) {
-	if(argc > 1 && std::string(argv[1]) == "--version") { std::printf("duel-engine %s\n", VERSION); return 0; }
-	std::ios::sync_with_stdio(false);
-	std::unique_ptr<Duel> duel;
-	bool ready = false;
-	std::string line;
-	while(std::getline(std::cin, line)) {
-		if(line.empty() || line == "\r") continue;
-		json req;
-		try { req = json::parse(line); } catch(...) { fail("bad json"); continue; }
-		std::string cmd = req.value("cmd", "");
-		json id = req.contains("id") ? req["id"] : json();
-		if(cmd == "quit") break;
-		if(cmd == "init") {
-			std::string err;
-			if(!load_cdb(req.value("cdb", ""), err) || !open_scripts(req.value("scripts", ""), err)) { fail(err); continue; }
-			ready = true;
-			int maj = 0, min = 0; OCG_GetVersion(&maj, &min);
-			emit({{"ev", "ready"}, {"id", id}, {"cards", g_cards.size()}, {"scripts", g_zip_index.size()}, {"core", std::to_string(maj) + "." + std::to_string(min)}, {"version", VERSION}});
-		} else if(cmd == "start") {
-			if(!ready) { fail("init first"); continue; }
-			duel = std::make_unique<Duel>();
-			std::string err;
-			bool ok = req.contains("setup") ? duel->create_layout(req["setup"], req.value("players", json::array()), req.value("seed", json()), err) : duel->create(req, err);
-			if(ok && req.value("dev", false)) duel->dev = true;
-			if(ok && req.contains("setup")) duel->split = req.value("view", std::string("split")) != "all";
-			if(!ok) { fail(err); duel.reset(); continue; }
-			emit({{"ev", "started"}, {"id", id}, {"seed", seed_json(duel->seed)}});
-			duel->send_states();   // the starting board (decks placed, empty hands) before the opening draws
-			duel->pump();
-		} else if(cmd == "respond") {
-			if(!duel || duel->over) { fail("no duel running"); continue; }
-			duel->respond(req);
-		} else if(cmd == "cards") {
-			// Card info for the UI from the same database the rules use: name, text, stats, effect strings.
-			json out = json::object();
-			for(auto& c : req.value("codes", json::array())) {
-				uint32_t code = c.get<uint32_t>();
-				auto it = g_cards.find(code);
-				if(it == g_cards.end()) continue;
-				out[std::to_string(code)] = card_json(code, it->second);
-			}
-			emit({{"ev", "cards"}, {"id", id}, {"cards", out}});
-		} else if(cmd == "search") {
-			// Card name search (declaring a card name): case-insensitive substring, official cards first, no tokens.
-			std::string q = lower(req.value("text", std::string()));
-			size_t limit = req.value("limit", 30u);
-			std::vector<std::pair<int, uint32_t>> hits;
-			for(auto& [code, r] : g_cards) {
-				if(r.alias || (r.type & TYPE_TOKEN) || r.name.empty()) continue;
-				std::string n = lower(r.name);
-				size_t at = n.find(q);
-				if(q.empty() || at == std::string::npos) continue;
-				hits.push_back({(at == 0 ? 0 : 1) * 1000 + (int)std::min<size_t>(n.size(), 999), code});
-			}
-			std::sort(hits.begin(), hits.end());
-			json out = json::array();
-			for(size_t i = 0; i < hits.size() && i < limit; i++) out.push_back(card_json(hits[i].second, g_cards[hits[i].second]));
-			emit({{"ev", "search"}, {"id", id}, {"cards", out}});
-		} else if(cmd == "dev") {
-			// Test tools (local duels started with "dev":true): change the duel and start it again from the result.
-			if(!duel || !duel->dev) { fail("dev commands are off in this duel"); continue; }
-			std::string err, op = req.value("op", "");
-			json L = op == "load" ? req.value("setup", json::object()) : duel->current_layout();
-			if(op == "load") {   // a saved layout; decks it leaves out stay as they are now
-				json cur = duel->current_layout();
-				if(!L.contains("players")) L["players"] = json::array({json::object(), json::object()});
-				for(int p = 0; p < 2 && p < (int)L["players"].size(); p++)
-					for(const char* k : {"deck", "extra"}) if(!L["players"][p].contains(k)) L["players"][p][k] = cur["players"][p][k];
-			}
-			int p = req.value("player", 0) & 1;
-			if(req.contains("turn")) L["turn"] = req["turn"].get<int>() & 1;
-			json& pl = L["players"][p];
-			auto first_free = [](json& zone, int lo, int hi) { for(int i = lo; i <= hi; i++) { while((int)zone.size() <= i) zone.push_back(nullptr); if(zone[i].is_null()) return i; } return -1; };
-			if(op == "spawn") {
-				uint32_t c = resolve_card(req.value("card", json()), err);
-				if(!c) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); continue; }
-				std::string to = req.value("to", std::string("hand"));
-				if(to == "hand" || to == "grave" || to == "removed" || to == "deck" || to == "extra") {
-					if(!pl.contains(to)) pl[to] = json::array();
-					pl[to].push_back(c);
-				} else if(to == "mzone" || to == "szone" || to == "field" || to == "emz") {
-					json& zone = pl[to == "mzone" || to == "emz" ? "mzone" : "szone"];
-					if(!zone.is_array()) zone = json::array();
-					int seq = req.contains("seq") ? req["seq"].get<int>() : to == "field" ? 5 : to == "emz" ? first_free(zone, 5, 6) : first_free(zone, 0, 4);
-					if(to == "emz" && seq >= 5) {   // the other player's monster may already be in that one (shared zones)
-						json& oz = L["players"][1 - p]["mzone"];
-						auto taken = [&](int s) { int os = 11 - s; return oz.is_array() && (int)oz.size() > os && !oz[os].is_null(); };
-						if(taken(seq)) seq = (seq == 5 && !taken(6) && (zone.size() <= 6 || zone[6].is_null())) ? 6 : -1;
-					}
-					if(seq < 0) { emit({{"ev", "dev"}, {"ok", false}, {"error", "no free zone"}}); continue; }
-					while((int)zone.size() <= seq) zone.push_back(nullptr);
-					json e = {{"code", c}, {"pos", pos_of(req.value("pos", json()), to == "szone" || to == "field" ? POS_FACEUP_ATTACK : POS_FACEUP_ATTACK)}};
-					if(req.contains("materials")) e["materials"] = req["materials"];
-					zone[seq] = e;
-				} else { emit({{"ev", "dev"}, {"ok", false}, {"error", "unknown place " + to}}); continue; }
-			} else if(op == "act") {   // summon / draw / damage / recover / destroy... (played for real)
-				json a = req.value("action", json::object());
-				a["player"] = p;
-				L["actions"] = json::array({a});
-				if(!req.contains("turn")) L["turn"] = duel->turnPlayer;
-			} else if(op == "lp") pl["lp"] = req.value("value", 8000);
-			else if(op == "remove") {
-				uint32_t c = resolve_card(req.value("card", json()), err);
-				if(!c) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); continue; }
-				bool gone = false;
-				for(const char* k : {"mzone", "szone", "hand", "grave", "removed", "extra", "deck"}) {
-					json& a = pl[k];
-					for(size_t i = 0; i < a.size() && !gone; i++) {
-						const json& e = a[i];
-						uint32_t ec = e.is_object() ? e.value("code", 0u) : (e.is_number() ? e.get<uint32_t>() : 0u);
-						if(ec != c) continue;
-						if(std::string(k) == "mzone" || std::string(k) == "szone") a[i] = nullptr; else a.erase(a.begin() + i);
-						gone = true;
-					}
-					if(gone) break;
+// ------------------------------------------------------------------ commands
+// One command line, run to the end (a duel up to its next prompt); its output lines are queued.
+void Engine::command(const std::string& line) {
+	if(line.empty() || line == "\r") return;
+	json req;
+	try { req = json::parse(line); } catch(...) { fail("bad json"); return; }
+	std::string cmd = req.value("cmd", "");
+	json id = req.contains("id") ? req["id"] : json();
+	if(cmd == "quit") { quit = true; return; }
+	if(cmd == "init") {
+		// A second init replaces the data (a running duel keeps going with the new data).
+		cards = CardMap(); close_scripts(); ready = false;
+		std::string err;
+		if(!load_cdb(*this, req.value("cdb", ""), err) || !open_scripts(*this, req.value("scripts", ""), err)) { fail(err); return; }
+		ready = true;
+		int maj = 0, min = 0; OCG_GetVersion(&maj, &min);
+		emit({{"ev", "ready"}, {"id", id}, {"cards", cards.size()}, {"scripts", zip_index.size()}, {"core", std::to_string(maj) + "." + std::to_string(min)}, {"version", VERSION}});
+	} else if(cmd == "start") {
+		if(!ready) { fail("init first"); return; }
+		duel = std::make_unique<Duel>(*this);
+		std::string err;
+		bool ok = false;
+		try { ok = req.contains("setup") ? duel->create_layout(req["setup"], req.value("players", json::array()), req.value("seed", json()), err) : duel->create(req, err); }
+		catch(...) { duel.reset(); throw; }   // e.g. a card code given as text: no half-built duel
+		if(ok && req.value("dev", false)) duel->dev = true;
+		if(ok && req.contains("setup")) duel->split = req.value("view", std::string("split")) != "all";
+		if(!ok) { fail(err); duel.reset(); return; }
+		emit({{"ev", "started"}, {"id", id}, {"seed", seed_json(duel->seed)}});
+		duel->send_states();   // the starting board (decks placed, empty hands) before the opening draws
+		duel->pump();
+	} else if(cmd == "respond") {
+		if(!duel || duel->over) { fail("no duel running"); return; }
+		duel->respond(req);
+	} else if(cmd == "cards") {
+		// Card info for the UI from the same database the rules use: name, text, stats, effect strings.
+		json out = json::object();
+		for(auto& c : req.value("codes", json::array())) {
+			uint32_t code = c.get<uint32_t>();
+			auto it = cards.find(code);
+			if(it == cards.end()) continue;
+			out[std::to_string(code)] = card_json(code, it->second);
+		}
+		emit({{"ev", "cards"}, {"id", id}, {"cards", out}});
+	} else if(cmd == "search") {
+		// Card name search (declaring a card name): case-insensitive substring, official cards first, no tokens.
+		std::string q = lower(req.value("text", std::string()));
+		size_t limit = req.value("limit", 30u);
+		std::vector<std::pair<int, uint32_t>> hits;
+		for(auto& [code, r] : cards) {
+			if(r.alias || (r.type & TYPE_TOKEN) || r.name.empty()) continue;
+			std::string n = lower(r.name);
+			size_t at = n.find(q);
+			if(q.empty() || at == std::string::npos) continue;
+			hits.push_back({(at == 0 ? 0 : 1) * 1000 + (int)std::min<size_t>(n.size(), 999), code});
+		}
+		std::sort(hits.begin(), hits.end());
+		json out = json::array();
+		for(size_t i = 0; i < hits.size() && i < limit; i++) out.push_back(card_json(hits[i].second, cards[hits[i].second]));
+		emit({{"ev", "search"}, {"id", id}, {"cards", out}});
+	} else if(cmd == "dev") {
+		// Test tools (local duels started with "dev":true): change the duel and start it again from the result.
+		if(!duel || !duel->dev) { fail("dev commands are off in this duel"); return; }
+		std::string err, op = req.value("op", "");
+		json L = op == "load" ? req.value("setup", json::object()) : duel->current_layout();
+		if(op == "load") {   // a saved layout; decks it leaves out stay as they are now
+			json cur = duel->current_layout();
+			if(!L.contains("players")) L["players"] = json::array({json::object(), json::object()});
+			for(int p = 0; p < 2 && p < (int)L["players"].size(); p++)
+				for(const char* k : {"deck", "extra"}) if(!L["players"][p].contains(k)) L["players"][p][k] = cur["players"][p][k];
+		}
+		int p = req.value("player", 0) & 1;
+		if(req.contains("turn")) L["turn"] = req["turn"].get<int>() & 1;
+		json& pl = L["players"][p];
+		auto first_free = [](json& zone, int lo, int hi) { for(int i = lo; i <= hi; i++) { while((int)zone.size() <= i) zone.push_back(nullptr); if(zone[i].is_null()) return i; } return -1; };
+		if(op == "spawn") {
+			uint32_t c = resolve_card(cards, req.value("card", json()), err);
+			if(!c) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); return; }
+			std::string to = req.value("to", std::string("hand"));
+			if(to == "hand" || to == "grave" || to == "removed" || to == "deck" || to == "extra") {
+				if(!pl.contains(to)) pl[to] = json::array();
+				pl[to].push_back(c);
+			} else if(to == "mzone" || to == "szone" || to == "field" || to == "emz") {
+				json& zone = pl[to == "mzone" || to == "emz" ? "mzone" : "szone"];
+				if(!zone.is_array()) zone = json::array();
+				int seq = req.contains("seq") ? req["seq"].get<int>() : to == "field" ? 5 : to == "emz" ? first_free(zone, 5, 6) : first_free(zone, 0, 4);
+				if(to == "emz" && seq >= 5) {   // the other player's monster may already be in that one (shared zones)
+					json& oz = L["players"][1 - p]["mzone"];
+					auto taken = [&](int s) { int os = 11 - s; return oz.is_array() && (int)oz.size() > os && !oz[os].is_null(); };
+					if(taken(seq)) seq = (seq == 5 && !taken(6) && (zone.size() <= 6 || zone[6].is_null())) ? 6 : -1;
 				}
-				if(!gone) { emit({{"ev", "dev"}, {"ok", false}, {"error", "that card isn't there"}}); continue; }
-			} else if(op == "clear") {
-				for(int q = 0; q < 2; q++) {
-					if(req.contains("player") && q != p) continue;
-					json& x = L["players"][q];
-					for(const char* k : {"mzone", "szone"}) {
-						for(auto& e : x[k]) if(!e.is_null()) { x["grave"].push_back(e["code"]); for(auto& m : e.value("materials", json::array())) x["grave"].push_back(m); }
-						x[k] = json::array();
-					}
+				if(seq < 0) { emit({{"ev", "dev"}, {"ok", false}, {"error", "no free zone"}}); return; }
+				while((int)zone.size() <= seq) zone.push_back(nullptr);
+				json e = {{"code", c}, {"pos", pos_of(req.value("pos", json()), to == "szone" || to == "field" ? POS_FACEUP_ATTACK : POS_FACEUP_ATTACK)}};
+				if(req.contains("materials")) e["materials"] = req["materials"];
+				zone[seq] = e;
+			} else { emit({{"ev", "dev"}, {"ok", false}, {"error", "unknown place " + to}}); return; }
+		} else if(op == "act") {   // summon / draw / damage / recover / destroy... (played for real)
+			json a = req.value("action", json::object());
+			a["player"] = p;
+			L["actions"] = json::array({a});
+			if(!req.contains("turn")) L["turn"] = duel->turnPlayer;
+		} else if(op == "lp") pl["lp"] = req.value("value", 8000);
+		else if(op == "remove") {
+			uint32_t c = resolve_card(cards, req.value("card", json()), err);
+			if(!c) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); return; }
+			bool gone = false;
+			for(const char* k : {"mzone", "szone", "hand", "grave", "removed", "extra", "deck"}) {
+				json& a = pl[k];
+				for(size_t i = 0; i < a.size() && !gone; i++) {
+					const json& e = a[i];
+					uint32_t ec = e.is_object() ? e.value("code", 0u) : (e.is_number() ? e.get<uint32_t>() : 0u);
+					if(ec != c) continue;
+					if(std::string(k) == "mzone" || std::string(k) == "szone") a[i] = nullptr; else a.erase(a.begin() + i);
+					gone = true;
 				}
-			} else if(op != "load" && op != "turn") { emit({{"ev", "dev"}, {"ok", false}, {"error", "unknown op " + op}}); continue; }
-			json decks = json::array();
-			auto next = std::make_unique<Duel>();
-			if(!next->create_layout(L, decks, json(), err)) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); continue; }
-			next->split = duel->split;
-			duel = std::move(next);
-			emit({{"ev", "reset"}});
-			emit({{"ev", "dev"}, {"ok", true}, {"op", op}});
-			duel->send_states();
-			duel->pump();
-		} else if(cmd == "resync") {
-			if(!duel) { fail("no duel running"); continue; }
-			duel->resync(req.value("player", 0));
-		} else if(cmd == "surrender") {
-			if(!duel || duel->over) { fail("no duel running"); continue; }
-			duel->over = true; duel->promptType = 0;
-			int p = req.value("player", 0);
-			emit({{"ev", "end"}, {"winner", 1 - p}, {"reason", "surrender"}});
-		} else fail("unknown cmd " + cmd);
-	}
-	return 0;
+				if(gone) break;
+			}
+			if(!gone) { emit({{"ev", "dev"}, {"ok", false}, {"error", "that card isn't there"}}); return; }
+		} else if(op == "clear") {
+			for(int q = 0; q < 2; q++) {
+				if(req.contains("player") && q != p) continue;
+				json& x = L["players"][q];
+				for(const char* k : {"mzone", "szone"}) {
+					for(auto& e : x[k]) if(!e.is_null()) { x["grave"].push_back(e["code"]); for(auto& m : e.value("materials", json::array())) x["grave"].push_back(m); }
+					x[k] = json::array();
+				}
+			}
+		} else if(op != "load" && op != "turn") { emit({{"ev", "dev"}, {"ok", false}, {"error", "unknown op " + op}}); return; }
+		json decks = json::array();
+		auto next = std::make_unique<Duel>(*this);
+		if(!next->create_layout(L, decks, json(), err)) { emit({{"ev", "dev"}, {"ok", false}, {"error", err}}); return; }
+		next->split = duel->split;
+		duel = std::move(next);
+		emit({{"ev", "reset"}});
+		emit({{"ev", "dev"}, {"ok", true}, {"op", op}});
+		duel->send_states();
+		duel->pump();
+	} else if(cmd == "resync") {
+		if(!duel) { fail("no duel running"); return; }
+		duel->resync(req.value("player", 0));
+	} else if(cmd == "surrender") {
+		if(!duel || duel->over) { fail("no duel running"); return; }
+		duel->over = true; duel->promptType = 0;
+		int p = req.value("player", 0);
+		emit({{"ev", "end"}, {"winner", 1 - p}, {"reason", "surrender"}});
+	} else fail("unknown cmd " + cmd);
 }
+
+Engine::~mdd_engine() { duel.reset(); close_scripts(); }
+
+// ------------------------------------------------------------------ C API (include/mdd.h)
+// Nothing leaves through the C API as an exception: a command that throws answers {"ev":"error"} and the engine stays
+// usable (what throws in practice is a bad value in a command, e.g. a card code given as text).
+static void fail_safely(Engine* e, const char* what) {
+	try { e->fail(std::string("command failed: ") + what); } catch(...) {}
+}
+
+extern "C" mdd_engine* mdd_open(void) {
+	try { return new mdd_engine(); } catch(...) { return nullptr; }
+}
+
+extern "C" int mdd_send(mdd_engine* e, const char* line) {
+	if(!e || e->quit) return 1;
+	try { e->command(line ? line : ""); }
+	catch(const std::exception& x) { fail_safely(e, x.what()); }
+	catch(...) { fail_safely(e, "unknown error"); }
+	return e->quit ? 1 : 0;
+}
+
+extern "C" const char* mdd_poll(mdd_engine* e) {
+	if(!e || e->queue.empty()) return nullptr;
+	e->polled.swap(e->queue.front());
+	e->queue.pop_front();
+	return e->polled.c_str();
+}
+
+extern "C" void mdd_close(mdd_engine* e) {
+	try { delete e; } catch(...) {}
+}
+
+extern "C" const char* mdd_version(void) { return VERSION; }

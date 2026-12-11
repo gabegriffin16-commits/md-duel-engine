@@ -1,0 +1,2 @@
+# Shell scripts run with bash on every CI runner, Windows included: keep LF.
+*.sh text eol=lf

@@ -1,5 +1,8 @@
 # Builds duel-engine.exe on every push, plays random self-play duels as a test, and on a "v*" tag publishes it as
 # a release (the md-duel game downloads its engine from here).
+# The "apple" job builds the engine library for iOS (the game's iPhone build links it in-process: iOS apps can't start
+# programs) as an xcframework, plus the program for macOS over the same library, self-played as a check. On a "v*"
+# tag the xcframework is added to the release.
 name: Build
 
 on:
@@ -20,17 +23,7 @@ jobs:
 
       - name: Fetch sources
         shell: bash
-        run: |
-          set -e
-          mkdir -p src-ext deps/miniz deps/sqlite
-          git clone --quiet https://github.com/edo9300/ygopro-core src-ext/ygopro-core
-          git -C src-ext/ygopro-core checkout --quiet 38d04c9feb1a26617407091380634c87262fe3f8
-          git -C src-ext/ygopro-core submodule update --init --quiet
-          curl -fsSL -o deps/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
-          curl -fsSL -o miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
-          unzip -q -o miniz.zip -d deps/miniz
-          curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
-          unzip -q -j -o sqlite.zip '*/sqlite3.c' '*/sqlite3.h' -d deps/sqlite
+        run: bash ci/fetch-deps.sh
 
       - name: Build
         shell: bash
@@ -53,6 +46,10 @@ jobs:
         shell: bash
         run: python tests/replay_check.py build/Release/duel-engine.exe cards.cdb scripts.zip 16 1 both
 
+      - name: Library check (mdd.dll replays the program's duels line for line)
+        shell: bash
+        run: REPLAY_ENGINE=build/Release/mdd.dll python tests/replay_check.py build/Release/duel-engine.exe cards.cdb scripts.zip 8 2 both
+
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -62,3 +59,69 @@ jobs:
           set -e
           mkdir out && cp build/Release/duel-engine.exe LICENSE README.md out/
           gh release create "$GITHUB_REF_NAME" out/duel-engine.exe out/LICENSE out/README.md --title "$GITHUB_REF_NAME" --notes "duel-engine $GITHUB_REF_NAME (source: this tag)"
+
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch sources
+        run: bash ci/fetch-deps.sh
+
+      - name: Build (macOS program and library)
+        run: |
+          set -e
+          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release -DOCGCORE_DIR="$PWD/src-ext/ygopro-core" -DDEPS_DIR="$PWD/deps"
+          cmake --build build-macos --parallel
+          ./build-macos/duel-engine --version
+
+      - name: Self-play test (macOS)
+        run: |
+          set -e
+          curl -fsSL -o scripts.zip https://codeload.github.com/ProjectIgnis/CardScripts/zip/refs/heads/master
+          curl -fsSL -o cards.cdb https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb
+          python3 tests/selfplay.py build-macos/duel-engine cards.cdb scripts.zip tests/decks/Snake-Eye.json tests/decks/Yubel.json 6 1
+          python3 tests/selfplay.py build-macos/duel-engine cards.cdb scripts.zip tests/decks/Labrynth.json tests/decks/Memento.json 6 2
+          python3 tests/selfplay.py build-macos/libmdd.dylib cards.cdb scripts.zip tests/decks/Snake-Eye.json tests/decks/Yubel.json 2 3
+          python3 tests/replay_check.py build-macos/duel-engine cards.cdb scripts.zip 8 1 both
+
+      - name: Build (iOS xcframework)
+        run: |
+          set -e
+          # device (arm64) and simulator (arm64 + x86_64) static libraries; Lua as C++ needs exceptions (clang's default)
+          for sdk in iphoneos iphonesimulator; do
+            archs="arm64"; [ "$sdk" = iphonesimulator ] && archs="arm64;x86_64"
+            cmake -S . -B "build-$sdk" -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES="$archs" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_BUILD_TYPE=Release -DMDD_PROGRAM=OFF \
+              -DOCGCORE_DIR="$PWD/src-ext/ygopro-core" -DDEPS_DIR="$PWD/deps"
+            cmake --build "build-$sdk" --parallel
+            lipo -info "build-$sdk/libmdd.a"
+          done
+          mkdir -p out
+          xcodebuild -create-xcframework \
+            -library build-iphoneos/libmdd.a -headers include \
+            -library build-iphonesimulator/libmdd.a -headers include \
+            -output out/mdd.xcframework
+          cp LICENSE README.md out/
+          (cd out && zip -qry mdd.xcframework.zip mdd.xcframework LICENSE README.md)
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdd-xcframework
+          path: out/mdd.xcframework.zip
+
+  publish-apple:
+    # after "build" created the release, so a failed apple job never holds back the Windows release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, apple]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mdd-xcframework
+
+      - name: Add the xcframework to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" mdd.xcframework.zip --clobber -R "$GITHUB_REPOSITORY"

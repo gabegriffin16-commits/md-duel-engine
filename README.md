@@ -1,7 +1,8 @@
 # duel-engine
 
 The rules helper behind the md-duel app: it runs a two-player Yu-Gi-Oh! duel in the real rules engine and talks JSON
-lines over stdin/stdout. The game runs it as a separate program.
+lines. On the desktop the game runs it as a separate program over stdin/stdout; the iPhone build links it as a library
+(iOS apps can't start programs), with the same protocol through a small C API (see Library).
 
 - License: **AGPL-3.0-or-later** (see `LICENSE`). This repository is the complete source of the helper.
 - Rules engine: [edo9300/ygopro-core](https://github.com/edo9300/ygopro-core) (AGPL-3.0-or-later), built in at commit
@@ -17,8 +18,45 @@ cmake -B build -DOCGCORE_DIR=<ygopro-core checkout, with the lua/src submodule> 
 cmake --build build --config Release
 ```
 
-`.github/workflows/build.yml` shows the exact downloads. `tests/selfplay.py` plays random duels to the end and fails on
-any message it can't decode. `tests/replay_check.py` checks that duels replay exactly (see Replays).
+`ci/fetch-deps.sh` fetches the exact sources CI builds with (ygopro-core at the commit above, json 3.11.3, miniz 3.0.2,
+SQLite 3.46.1). Targets: `duel-engine` (the program), `mdd` (static library: the whole engine, core / Lua / SQLite /
+miniz included), `mdd_shared` (the same as `mdd.dll` / `libmdd.so` / `libmdd.dylib`, for tests). `-DMDD_PROGRAM=OFF`
+builds only `mdd`.
+
+Tests (the engine may be the program or the shared library in all of them; `tests/libengine.py` runs the library
+in-process behind the same interface):
+- `tests/selfplay.py` plays random duels to the end and fails on any message it can't decode.
+- `tests/replay_check.py` checks that duels replay exactly (see Replays); `REPLAY_ENGINE=<other build>` replays them
+  with another build, which must answer every line the same.
+- `tests/parity.py <reference program> <cdb> <zip> <engine...>` records random duels with the reference and feeds the
+  whole command list (plus card info, search, a test layout with dev commands and bad commands) to each engine: a
+  program's stdout must be the same bytes, a library's lines the same lines.
+
+## Library
+
+`include/mdd.h`:
+
+```c
+mdd_engine* mdd_open(void);                        // a new engine (send "init" first)
+int mdd_send(mdd_engine* e, const char* line);     // runs one command to the end; 1 once it got "quit"
+const char* mdd_poll(mdd_engine* e);               // next output line (no newline), NULL when none
+void mdd_close(mdd_engine* e);
+const char* mdd_version(void);
+```
+
+The program (`src/driver.cpp`) is that loop over stdin / stdout, so the program and the library answer the same lines
+for the same commands. Every engine has its own card data, scripts and duel (nothing global: each `mdd_open` starts from
+scratch); one engine is used from one thread at a time, different engines may run on different threads. No call throws
+or exits: a command that fails (e.g. a card code sent as text) answers `{"ev":"error","error":"command failed: ..."}`
+and the engine stays usable (the program used to crash on those).
+
+CI builds `mdd.xcframework` (iOS arm64 device + arm64 / x86_64 simulator static libraries with `mdd.h`, iOS 14+) on
+macOS, plus the program for macOS over the same library, self-played. The xcframework is a build artifact on every run
+and a release asset (`mdd.xcframework.zip`) on `v*` tags. Lua is compiled as C++ and raises errors as C++ exceptions,
+so whatever links `mdd` must not turn exceptions off for it (its own code may).
+
+**License:** a program that links this library is a work based on it, so it is covered by the AGPL as a whole: whoever
+receives that program is owed its complete source (the program's own code included), under the AGPL.
 
 ## Protocol
 
