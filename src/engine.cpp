@@ -24,7 +24,7 @@
 #include "mdd.h"
 
 using json = nlohmann::json;
-static const char* VERSION = "0.4.1";
+static const char* VERSION = "0.5.0";
 
 // ------------------------------------------------------------------ one engine (mdd_open)
 struct CardRow { uint32_t alias = 0, type = 0, level = 0, attribute = 0; uint64_t race = 0; int32_t atk = 0, def = 0; std::vector<uint16_t> setcodes;
